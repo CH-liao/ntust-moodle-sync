@@ -1,0 +1,547 @@
+"""NTUST Moodle (moodle2.ntust.edu.tw) course resource batch sync script.
+
+Reads MOODLE_SESSION from a local .env file (or prompts interactively on a
+new machine), resolves the current user's Desktop/Moodle_download directory
+portably across Windows/macOS/Linux, and downloads new course materials into
+per-course subdirectories while tracking per-PC state in .downloaded.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from typing import Any
+from urllib.parse import unquote, urljoin, urlparse
+
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+import requests
+
+BASE_URL = "https://moodle2.ntust.edu.tw"
+AJAX_ENDPOINT = f"{BASE_URL}/lib/ajax/service.php"
+REQUEST_TIMEOUT = 20
+REQUEST_DELAY_SEC = 0.5
+ENV_FILE = Path(".env")
+ENV_EXAMPLE_FILE = Path(".env.example")
+STATE_FILENAME = ".downloaded.json"
+DEFAULT_FOLDER_NAME = "Moodle_download"
+PLACEHOLDER_SESSION = "paste_your_MoodleSession_cookie_here"
+INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+class SessionExpiredError(RuntimeError):
+    """Raised when MOODLE_SESSION is missing, invalid, or expired."""
+
+
+def get_desktop_dir() -> Path:
+    """Resolve the current user's Desktop folder portably across OSes and PCs."""
+    fallback = Path.home() / "Desktop"
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                raw_desktop, _ = winreg.QueryValueEx(key, "Desktop")
+                expanded = Path(os.path.expandvars(str(raw_desktop)))
+                if expanded.exists():
+                    return expanded
+        except OSError:
+            pass
+    return fallback
+
+
+def get_default_download_dir() -> Path:
+    """Return <Current User Desktop>/Moodle_download."""
+    return get_desktop_dir() / DEFAULT_FOLDER_NAME
+
+
+def ensure_env_and_session() -> str:
+    """Load MOODLE_SESSION from .env, or guide first-time setup on a new PC."""
+    if not ENV_FILE.exists():
+        if ENV_EXAMPLE_FILE.exists():
+            ENV_FILE.write_text(
+                ENV_EXAMPLE_FILE.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        else:
+            ENV_FILE.write_text(
+                f"MOODLE_SESSION={PLACEHOLDER_SESSION}\n"
+                "COURSE_CLASSIFICATION=inprogress\n",
+                encoding="utf-8",
+            )
+
+    load_dotenv(dotenv_path=ENV_FILE, override=True)
+    moodle_session = os.getenv("MOODLE_SESSION", "").strip()
+
+    if moodle_session and moodle_session != PLACEHOLDER_SESSION:
+        return moodle_session
+
+    if not sys.stdin.isatty():
+        return ""
+
+    print("MOODLE_SESSION is not configured yet (e.g., on a newly cloned machine).")
+    print("Log in to https://moodle2.ntust.edu.tw, press F12 -> Application -> Cookies, and copy MoodleSession.")
+    entered = input("Paste MoodleSession here (or press Enter to exit and edit .env manually): ").strip()
+    if not entered:
+        return ""
+
+    update_env_session(entered)
+    return entered
+
+
+def update_env_session(new_session: str) -> None:
+    """Persist MOODLE_SESSION into local .env without touching other settings."""
+    lines = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
+    updated = False
+    out_lines: list[str] = []
+    for line in lines:
+        if line.strip().startswith("MOODLE_SESSION="):
+            out_lines.append(f"MOODLE_SESSION={new_session}")
+            updated = True
+        else:
+            out_lines.append(line)
+    if not updated:
+        out_lines.insert(0, f"MOODLE_SESSION={new_session}")
+    ENV_FILE.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+
+def sanitize_name(name: str, fallback: str = "untitled") -> str:
+    """Return a Windows-safe file or folder name."""
+    cleaned = INVALID_WIN_CHARS.sub("_", name).strip().strip(".")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:150] if cleaned else fallback
+
+
+def is_login_redirect(resp: requests.Response) -> bool:
+    """Detect whether Moodle redirected the request to a login/SSO page."""
+    final_url = resp.url.lower()
+    if "sso" in final_url or "/login/" in final_url:
+        return True
+    content_type = resp.headers.get("Content-Type", "").lower()
+    if "text/html" in content_type and "loginform" in resp.text.lower():
+        return True
+    return False
+
+
+def create_http_session(moodle_session: str) -> requests.Session:
+    """Create a requests.Session configured with the MoodleSession cookie."""
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            )
+        }
+    )
+    session.cookies.set(
+        "MoodleSession",
+        moodle_session.strip(),
+        domain="moodle2.ntust.edu.tw",
+        path="/",
+    )
+    return session
+
+
+def fetch_sesskey_and_dashboard(session: requests.Session) -> tuple[str, str]:
+    """Fetch /my/courses.php, verify session validity, and extract sesskey."""
+    resp = session.get(f"{BASE_URL}/my/courses.php", timeout=REQUEST_TIMEOUT)
+    if is_login_redirect(resp) or resp.status_code >= 400:
+        raise SessionExpiredError(
+            "MoodleSession is invalid or expired. Please log in to moodle2.ntust.edu.tw again and update .env."
+        )
+
+    match = re.search(r'"sesskey"\s*:\s*"([A-Za-z0-9]+)"', resp.text)
+    if not match:
+        match = re.search(r"sesskey=([A-Za-z0-9]+)", resp.text)
+    if not match:
+        raise SessionExpiredError(
+            "Could not extract sesskey from the page. MoodleSession may have expired or the page layout changed."
+        )
+
+    return match.group(1), resp.text
+
+
+def fetch_courses(
+    session: requests.Session,
+    sesskey: str,
+    dashboard_html: str,
+    classification: str = "inprogress",
+) -> list[dict[str, str]]:
+    """Fetch enrolled courses via Moodle AJAX API, with HTML link fallback."""
+    payload = [
+        {
+            "index": 0,
+            "methodname": "core_course_get_enrolled_courses_by_timeline_classification",
+            "args": {
+                "offset": 0,
+                "limit": 0,
+                "classification": classification,
+                "sort": "fullname",
+                "customfieldname": "",
+                "customfieldvalue": "",
+            },
+        }
+    ]
+    params = {
+        "sesskey": sesskey,
+        "info": "core_course_get_enrolled_courses_by_timeline_classification",
+    }
+
+    courses: list[dict[str, str]] = []
+    try:
+        resp = session.post(
+            AJAX_ENDPOINT,
+            params=params,
+            json=payload,
+            timeout=REQUEST_TIMEOUT,
+        )
+        data = resp.json()
+        if isinstance(data, list) and data and not data[0].get("error"):
+            raw_courses = data[0].get("data", {}).get("courses", [])
+            for c in raw_courses:
+                view_url = c.get("viewurl") or f"{BASE_URL}/course/view.php?id={c['id']}"
+                courses.append(
+                    {
+                        "id": str(c.get("id", "")),
+                        "name": c.get("fullname") or c.get("shortname") or f"course_{c.get('id')}",
+                        "url": urljoin(BASE_URL, view_url),
+                    }
+                )
+            if courses:
+                return courses
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        pass
+
+    soup = BeautifulSoup(dashboard_html, "html.parser")
+    seen_urls: set[str] = set()
+    for anchor in soup.select('a[href*="course/view.php?id="]'):
+        href = anchor.get("href", "")
+        full_url = urljoin(BASE_URL, href).split("#")[0]
+        if full_url in seen_urls:
+            continue
+        seen_urls.add(full_url)
+        label = anchor.get_text(" ", strip=True) or full_url.split("id=")[-1]
+        courses.append({"id": full_url.split("id=")[-1], "name": label, "url": full_url})
+
+    return courses
+
+
+def add_unique_url(target: list[str], seen: set[str], raw_url: str) -> None:
+    """Normalize and append a URL if not already seen."""
+    clean_url = urljoin(BASE_URL, raw_url).split("#")[0]
+    if clean_url not in seen:
+        seen.add(clean_url)
+        target.append(clean_url)
+
+
+def is_downloadable_pluginfile(url: str) -> bool:
+    """Filter out UI icons/avatars and keep real course file attachments."""
+    lower = url.lower()
+    if "pluginfile.php" not in lower:
+        return False
+    ignored_markers = ("/user/icon/", "/theme/", "/course/overviewfiles/")
+    return not any(marker in lower for marker in ignored_markers)
+
+
+def extract_subpage_pluginfiles(session: requests.Session, subpage_url: str) -> list[str]:
+    """Fetch a folder or assignment subpage and extract attached pluginfile URLs."""
+    time.sleep(REQUEST_DELAY_SEC)
+    resp = session.get(subpage_url, timeout=REQUEST_TIMEOUT)
+    if is_login_redirect(resp):
+        raise SessionExpiredError("MoodleSession expired while scanning subpage.")
+    if resp.status_code >= 400:
+        return []
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    found: list[str] = []
+    seen: set[str] = set()
+    for tag in soup.select("a[href]"):
+        href = tag.get("href", "")
+        full = urljoin(BASE_URL, href)
+        if is_downloadable_pluginfile(full):
+            add_unique_url(found, seen, full)
+    return found
+
+
+def collect_course_resources(session: requests.Session, course_url: str) -> list[str]:
+    """Scan a course page for resource, folder, assignment, and direct file links."""
+    time.sleep(REQUEST_DELAY_SEC)
+    resp = session.get(course_url, timeout=REQUEST_TIMEOUT)
+    if is_login_redirect(resp):
+        raise SessionExpiredError("MoodleSession expired while scanning course page.")
+    resp.raise_for_status()
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    resource_urls: list[str] = []
+    seen: set[str] = set()
+    subpages: list[str] = []
+    seen_subpages: set[str] = set()
+
+    for tag in soup.select("a[href]"):
+        href = tag.get("href", "")
+        full = urljoin(BASE_URL, href)
+        if "mod/resource/view.php" in full:
+            add_unique_url(resource_urls, seen, full)
+        elif "mod/folder/view.php" in full or "mod/assign/view.php" in full:
+            add_unique_url(subpages, seen_subpages, full)
+        elif is_downloadable_pluginfile(full):
+            add_unique_url(resource_urls, seen, full)
+
+    for sub_url in subpages:
+        for file_url in extract_subpage_pluginfiles(session, sub_url):
+            add_unique_url(resource_urls, seen, file_url)
+
+    return resource_urls
+
+
+def parse_filename_from_response(resp: requests.Response, fallback_url: str) -> str:
+    """Extract a clean filename from Content-Disposition header or URL path."""
+    disposition = resp.headers.get("Content-Disposition", "")
+    utf8_match = re.search(r"filename\*\s*=\s*UTF-8''([^;]+)", disposition, re.IGNORECASE)
+    if utf8_match:
+        return sanitize_name(unquote(utf8_match.group(1)))
+
+    std_match = re.search(r'filename\s*=\s*"?([^";]+)"?', disposition, re.IGNORECASE)
+    if std_match:
+        raw_name = std_match.group(1).strip()
+        try:
+            raw_name = raw_name.encode("latin-1").decode("utf-8")
+        except UnicodeError:
+            pass
+        return sanitize_name(unquote(raw_name))
+
+    path_name = Path(urlparse(resp.url or fallback_url).path).name
+    return sanitize_name(unquote(path_name), fallback="downloaded_file")
+
+
+def find_embedded_file_url(html: str, page_url: str) -> str | None:
+    """Find the actual pluginfile.php link when Moodle renders a wrapper HTML page."""
+    soup = BeautifulSoup(html, "html.parser")
+    selectors = [
+        ".resourceworkaround a[href]",
+        "object[data]",
+        "iframe[src]",
+        'a[href*="pluginfile.php"]',
+    ]
+    for selector in selectors:
+        for node in soup.select(selector):
+            candidate = node.get("href") or node.get("data") or node.get("src") or ""
+            full = urljoin(page_url, candidate)
+            if "pluginfile.php" in full:
+                return full
+    return None
+
+
+def unique_target_path(directory: Path, filename: str) -> Path:
+    """Avoid overwriting distinct files with identical names in the same folder."""
+    candidate = directory / filename
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    counter = 1
+    while True:
+        alt = directory / f"{stem}_{counter}{suffix}"
+        if not alt.exists():
+            return alt
+        counter += 1
+
+
+def download_resource(
+    session: requests.Session,
+    url: str,
+    course_dir: Path,
+    dry_run: bool = False,
+) -> Path | None:
+    """Resolve and stream-download a single Moodle resource into course_dir."""
+    time.sleep(REQUEST_DELAY_SEC)
+    resp = session.get(url, stream=True, allow_redirects=True, timeout=REQUEST_TIMEOUT)
+    try:
+        if is_login_redirect(resp):
+            raise SessionExpiredError("MoodleSession expired while downloading file.")
+        resp.raise_for_status()
+
+        content_type = resp.headers.get("Content-Type", "").lower()
+        if "text/html" in content_type:
+            html_body = resp.text
+            embedded_url = find_embedded_file_url(html_body, resp.url)
+            resp.close()
+            if not embedded_url:
+                return None
+            time.sleep(REQUEST_DELAY_SEC)
+            resp = session.get(
+                embedded_url, stream=True, allow_redirects=True, timeout=REQUEST_TIMEOUT
+            )
+            if is_login_redirect(resp):
+                raise SessionExpiredError("MoodleSession expired while downloading file.")
+            resp.raise_for_status()
+            if "text/html" in resp.headers.get("Content-Type", "").lower():
+                return None
+
+        filename = parse_filename_from_response(resp, url)
+        if dry_run:
+            return course_dir / filename
+
+        course_dir.mkdir(parents=True, exist_ok=True)
+        target_path = unique_target_path(course_dir, filename)
+        temp_path = target_path.with_suffix(target_path.suffix + ".part")
+
+        with temp_path.open("wb") as fh:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if chunk:
+                    fh.write(chunk)
+        temp_path.replace(target_path)
+        return target_path
+    finally:
+        resp.close()
+
+
+def load_state(state_path: Path) -> dict[str, Any]:
+    """Load previously downloaded resource records."""
+    if not state_path.exists():
+        return {}
+    try:
+        return json.loads(state_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_state(state_path: Path, state: dict[str, Any]) -> None:
+    """Persist downloaded resource records cleanly in UTF-8 JSON."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments."""
+    parser = argparse.ArgumentParser(
+        description="Sync course materials from NTUST Moodle (moodle2.ntust.edu.tw)."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Check which new files would be downloaded without writing to disk or updating state.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Ignore existing sync history and re-download all resources.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    """Run the Moodle course resource sync workflow."""
+    args = parse_args()
+    moodle_session = ensure_env_and_session()
+    if not moodle_session:
+        print("[Error] Please set a valid MOODLE_SESSION in .env first.", file=sys.stderr)
+        return 1
+
+    custom_dir = os.getenv("DOWNLOAD_DIR", "").strip()
+    download_root = Path(custom_dir).expanduser() if custom_dir else get_default_download_dir()
+    classification = os.getenv("COURSE_CLASSIFICATION", "inprogress").strip() or "inprogress"
+    state_path = download_root / STATE_FILENAME
+
+    if not args.dry_run:
+        download_root.mkdir(parents=True, exist_ok=True)
+
+    print(f"Target directory: {download_root}")
+
+    session = create_http_session(moodle_session)
+    state = {} if args.force else load_state(state_path)
+
+    print("Verifying MOODLE_SESSION and fetching enrolled courses...")
+    try:
+        sesskey, dashboard_html = fetch_sesskey_and_dashboard(session)
+        courses = fetch_courses(session, sesskey, dashboard_html, classification)
+    except SessionExpiredError as exc:
+        print(f"[Auth Error] {exc}", file=sys.stderr)
+        return 1
+    except requests.RequestException as exc:
+        print(f"[Connection Error] Failed to reach moodle2.ntust.edu.tw: {exc}", file=sys.stderr)
+        return 1
+
+    if not courses:
+        print("No courses found (check COURSE_CLASSIFICATION or your current enrollment).")
+        return 0
+
+    print(f"Found {len(courses)} course(s). Scanning resources...\n")
+    new_count = 0
+    skip_count = 0
+
+    for course in courses:
+        course_name = sanitize_name(course["name"], fallback=f"course_{course['id']}")
+        course_dir = download_root / course_name
+        print(f"=== {course['name']} ===")
+
+        try:
+            resources = collect_course_resources(session, course["url"])
+        except SessionExpiredError as exc:
+            print(f"\n[Aborted] {exc}", file=sys.stderr)
+            if not args.dry_run:
+                save_state(state_path, state)
+            return 1
+        except requests.RequestException as exc:
+            print(f"  [Skipped] Failed to load course page: {exc}")
+            continue
+
+        if not resources:
+            print("  (No downloadable files found)")
+            continue
+
+        for res_url in resources:
+            if res_url in state:
+                skip_count += 1
+                continue
+
+            try:
+                saved_path = download_resource(
+                    session, res_url, course_dir, dry_run=args.dry_run
+                )
+            except SessionExpiredError as exc:
+                print(f"\n[Aborted] {exc}", file=sys.stderr)
+                if not args.dry_run:
+                    save_state(state_path, state)
+                return 1
+            except requests.RequestException as exc:
+                print(f"  [Failed] {res_url} -> {exc}")
+                continue
+
+            if saved_path is None:
+                continue
+
+            new_count += 1
+            tag = "[Would Download]" if args.dry_run else "[Downloaded]"
+            print(f"  {tag} {saved_path}")
+
+            if not args.dry_run:
+                state[res_url] = {
+                    "course": course["name"],
+                    "filename": saved_path.name,
+                    "downloaded_at": datetime.now().isoformat(timespec="seconds"),
+                }
+
+    if not args.dry_run:
+        save_state(state_path, state)
+
+    print(f"\nDone! Downloaded {new_count} new file(s), skipped {skip_count} already-synced file(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
