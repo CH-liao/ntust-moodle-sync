@@ -237,12 +237,62 @@ def fetch_courses(
     return courses
 
 
+def add_unique_resource(
+    target: list[dict[str, str]],
+    seen: set[str],
+    raw_url: str,
+    section: str,
+) -> None:
+    """Normalize and append a resource entry if its URL has not been seen."""
+    clean_url = urljoin(BASE_URL, raw_url).split("#")[0]
+    if clean_url not in seen:
+        seen.add(clean_url)
+        target.append({"url": clean_url, "section": section})
+
+
 def add_unique_url(target: list[str], seen: set[str], raw_url: str) -> None:
     """Normalize and append a URL if not already seen."""
     clean_url = urljoin(BASE_URL, raw_url).split("#")[0]
     if clean_url not in seen:
         seen.add(clean_url)
         target.append(clean_url)
+
+
+def extract_section_folder_name(section_el: Any, index: int) -> str:
+    """Extract an ordered, Windows-safe folder name for a Moodle course section."""
+    raw_num = section_el.get("data-number")
+    if raw_num is None:
+        id_attr = section_el.get("id", "")
+        num_match = re.search(r"(\d+)$", id_attr)
+        num = int(num_match.group(1)) if num_match else index
+    else:
+        try:
+            num = int(raw_num)
+        except ValueError:
+            num = index
+
+    title_el = section_el.select_one(
+        '.sectionname, [data-for="section_title"], h3.sectionname, h2, h3'
+    )
+    title_text = ""
+    if title_el is not None:
+        def _is_hidden_span(tag: Any) -> bool:
+            if tag.name != "span":
+                return False
+            classes = tag.get("class") or []
+            if isinstance(classes, str):
+                classes = classes.split()
+            return any(c in ("accesshide", "sr-only", "hidden") for c in classes)
+
+        parts = [
+            text.strip()
+            for text in title_el.find_all(string=True)
+            if text.strip() and not any(_is_hidden_span(p) for p in text.parents)
+        ]
+        title_text = " ".join(parts)
+
+    clean_title = sanitize_name(title_text, fallback=f"Section_{num}")
+    return f"{num:02d}_{clean_title}"
 
 
 def is_downloadable_pluginfile(url: str) -> bool:
@@ -274,8 +324,34 @@ def extract_subpage_pluginfiles(session: requests.Session, subpage_url: str) -> 
     return found
 
 
-def collect_course_resources(session: requests.Session, course_url: str) -> list[str]:
-    """Scan a course page for resource, folder, assignment, and direct file links."""
+def scan_container_resources(
+    session: requests.Session,
+    container: Any,
+    section_name: str,
+    resources: list[dict[str, str]],
+    seen: set[str],
+) -> None:
+    """Extract direct and subpage resources inside a single section or page container."""
+    subpages: list[str] = []
+    seen_subpages: set[str] = set()
+
+    for tag in container.select("a[href]"):
+        href = tag.get("href", "")
+        full = urljoin(BASE_URL, href)
+        if "mod/resource/view.php" in full:
+            add_unique_resource(resources, seen, full, section_name)
+        elif "mod/folder/view.php" in full or "mod/assign/view.php" in full:
+            add_unique_url(subpages, seen_subpages, full)
+        elif is_downloadable_pluginfile(full):
+            add_unique_resource(resources, seen, full, section_name)
+
+    for sub_url in subpages:
+        for file_url in extract_subpage_pluginfiles(session, sub_url):
+            add_unique_resource(resources, seen, file_url, section_name)
+
+
+def collect_course_resources(session: requests.Session, course_url: str) -> list[dict[str, str]]:
+    """Scan a course page by section (e.g., week dates) for downloadable resources."""
     time.sleep(REQUEST_DELAY_SEC)
     resp = session.get(course_url, timeout=REQUEST_TIMEOUT)
     if is_login_redirect(resp):
@@ -283,26 +359,21 @@ def collect_course_resources(session: requests.Session, course_url: str) -> list
     resp.raise_for_status()
 
     soup = BeautifulSoup(resp.text, "html.parser")
-    resource_urls: list[str] = []
+    resources: list[dict[str, str]] = []
     seen: set[str] = set()
-    subpages: list[str] = []
-    seen_subpages: set[str] = set()
 
-    for tag in soup.select("a[href]"):
-        href = tag.get("href", "")
-        full = urljoin(BASE_URL, href)
-        if "mod/resource/view.php" in full:
-            add_unique_url(resource_urls, seen, full)
-        elif "mod/folder/view.php" in full or "mod/assign/view.php" in full:
-            add_unique_url(subpages, seen_subpages, full)
-        elif is_downloadable_pluginfile(full):
-            add_unique_url(resource_urls, seen, full)
+    sections = soup.select("li.section")
+    if not sections:
+        sections = soup.select('[data-for="section"]')
 
-    for sub_url in subpages:
-        for file_url in extract_subpage_pluginfiles(session, sub_url):
-            add_unique_url(resource_urls, seen, file_url)
+    if sections:
+        for index, section_el in enumerate(sections):
+            section_name = extract_section_folder_name(section_el, index)
+            scan_container_resources(session, section_el, section_name, resources, seen)
+    else:
+        scan_container_resources(session, soup, "", resources, seen)
 
-    return resource_urls
+    return resources
 
 
 def parse_filename_from_response(resp: requests.Response, fallback_url: str) -> str:
@@ -504,14 +575,17 @@ def main() -> int:
             print("  (No downloadable files found)")
             continue
 
-        for res_url in resources:
+        for item in resources:
+            res_url = item["url"]
             if res_url in state:
                 skip_count += 1
                 continue
 
+            target_dir = course_dir / item["section"] if item["section"] else course_dir
+
             try:
                 saved_path = download_resource(
-                    session, res_url, course_dir, dry_run=args.dry_run
+                    session, res_url, target_dir, dry_run=args.dry_run
                 )
             except SessionExpiredError as exc:
                 print(f"\n[Aborted] {exc}", file=sys.stderr)
@@ -532,6 +606,7 @@ def main() -> int:
             if not args.dry_run:
                 state[res_url] = {
                     "course": course["name"],
+                    "section": item["section"],
                     "filename": saved_path.name,
                     "downloaded_at": datetime.now().isoformat(timespec="seconds"),
                 }
