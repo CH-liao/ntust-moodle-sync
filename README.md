@@ -5,7 +5,7 @@ A lightweight batch synchronization tool for downloading course materials from N
 ## Features & Portability
 
 - **Automatic Desktop Detection**: Automatically detects the current user's Desktop path (even across different Windows usernames or OneDrive Desktop redirection) and stores files in `Desktop\Moodle_download`.
-- **Organized by Course & Date/Section**: Automatically places downloaded materials into `<Course Name>/<Section or Week Date>/` subfolders (e.g., `10.26 - 11.01/`) matching the course layout on Moodle.
+- **Organized by Short Course Name & Date/Section**: Automatically strips verbose NTUST semester/department/course-code prefixes and English duplicates (e.g., saving into `微積分(上)\10.26 - 11.01\`) so folders stay clean and readable.
 - **Per-PC Sync Tracking**: Records downloaded resource URLs in `.downloaded.json` inside the target download folder, preventing conflicts or skipped files when used across multiple computers.
 - **One-Click Initialization**: Double-clicking `run.bat` on a new machine automatically sets up `.venv`, installs dependencies, generates `.env` from `.env.example` if missing, and prompts for your `MoodleSession`.
 

@@ -121,6 +121,26 @@ def sanitize_name(name: str, fallback: str = "untitled") -> str:
     return cleaned[:150] if cleaned else fallback
 
 
+def simplify_course_name(raw_name: str, fallback: str = "untitled") -> str:
+    """Extract a concise course title (Chinese title, or English fallback)."""
+    name = re.sub(r"\s+", " ", raw_name).strip()
+    name = re.sub(r"^\d{2,3}\.\d+\s*", "", name)
+    name = re.sub(r"^[\u3010\[][^\u3011\]]+[\u3011\]]\s*", "", name)
+    name = re.sub(r"^[A-Za-z]{1,6}\d{3,}[A-Za-z0-9_-]*\s*", "", name)
+    name = re.sub(r"\s*_?\s*[\u3010\[].*$", "", name).strip()
+    name = re.sub(r"\s+_$", "", name).strip()
+
+    if re.search(r"[\u4e00-\u9fff]", name):
+        match = re.match(
+            r"^(.+?[\u4e00-\u9fff](?:[\)）]|\s*[\(（][^\)）]{1,8}[\)）])*)\s+[A-Za-z][A-Za-z0-9\s:;,.\-&/'()+\u2013]*$",
+            name,
+        )
+        if match:
+            name = match.group(1).strip()
+
+    return sanitize_name(name, fallback=fallback)
+
+
 def is_login_redirect(resp: requests.Response) -> bool:
     """Detect whether Moodle redirected the request to a login/SSO page."""
     final_url = resp.url.lower()
@@ -629,9 +649,9 @@ def main() -> int:
     skip_count = 0
 
     for course in courses:
-        course_name = sanitize_name(course["name"], fallback=f"course_{course['id']}")
+        course_name = simplify_course_name(course["name"], fallback=f"course_{course['id']}")
         course_dir = download_root / course_name
-        print(f"=== {course['name']} ===")
+        print(f"=== {course_name} ===")
 
         try:
             resources = collect_course_resources(session, course["url"])
