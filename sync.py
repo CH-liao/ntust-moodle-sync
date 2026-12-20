@@ -258,8 +258,24 @@ def add_unique_url(target: list[str], seen: set[str], raw_url: str) -> None:
         target.append(clean_url)
 
 
+MONTH_NAME_TO_NUM = {
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
+}
+
+
 def _is_hidden_or_control(tag: Any) -> bool:
-    """Return True for screen-reader, hidden, or bulk-select UI elements."""
+    """Return True for screen-reader, hidden, badge, or bulk-select UI elements."""
     if not getattr(tag, "name", None):
         return False
     if tag.get("aria-hidden") == "true":
@@ -275,12 +291,30 @@ def _is_hidden_or_control(tag: Any) -> bool:
         "d-none",
         "bulkselect",
         "form-check-label",
+        "badge",
     }
     return any(c in hidden_classes for c in classes)
 
 
+def _format_section_dates(text: str) -> str:
+    """Convert Moodle Chinese/English month-day tokens into zero-padded MM.DD."""
+    formatted = re.sub(
+        r"(\d{1,2})\s*\u6708\s*(\d{1,2})\s*\u65e5",
+        lambda m: f"{int(m.group(1)):02d}.{int(m.group(2)):02d}",
+        text,
+    )
+    month_pattern = "|".join(MONTH_NAME_TO_NUM.keys())
+    formatted = re.sub(
+        rf"\b(\d{{1,2}})\s+({month_pattern})\b",
+        lambda m: f"{MONTH_NAME_TO_NUM[m.group(2).lower()]:02d}.{int(m.group(1)):02d}",
+        formatted,
+        flags=re.IGNORECASE,
+    )
+    return formatted
+
+
 def _clean_section_title(raw_title: str) -> str:
-    """Remove Moodle bulk-select prefixes and duplicated consecutive titles."""
+    """Remove bulk-select/current-week labels, collapse duplicates, and normalize dates."""
     collapsed = re.sub(r"\s+", " ", raw_title).strip()
     collapsed = re.sub(
         r"^(?:\u9078\u53d6\u55ae\u5143|Select section)\s*",
@@ -288,10 +322,22 @@ def _clean_section_title(raw_title: str) -> str:
         collapsed,
         flags=re.IGNORECASE,
     ).strip()
+    collapsed = re.sub(
+        r"\s*(?:\u672c\u9031|\u672c\u5468|Current|This week)$",
+        "",
+        collapsed,
+        flags=re.IGNORECASE,
+    ).strip()
     dup_match = re.match(r"^(.+?)\s+\1$", collapsed)
     if dup_match:
         collapsed = dup_match.group(1).strip()
-    return collapsed
+        collapsed = re.sub(
+            r"\s*(?:\u672c\u9031|\u672c\u5468|Current|This week)$",
+            "",
+            collapsed,
+            flags=re.IGNORECASE,
+        ).strip()
+    return _format_section_dates(collapsed)
 
 
 def extract_section_folder_name(section_el: Any, index: int) -> str:
