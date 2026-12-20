@@ -258,8 +258,44 @@ def add_unique_url(target: list[str], seen: set[str], raw_url: str) -> None:
         target.append(clean_url)
 
 
+def _is_hidden_or_control(tag: Any) -> bool:
+    """Return True for screen-reader, hidden, or bulk-select UI elements."""
+    if not getattr(tag, "name", None):
+        return False
+    if tag.get("aria-hidden") == "true":
+        return True
+    classes = tag.get("class") or []
+    if isinstance(classes, str):
+        classes = classes.split()
+    hidden_classes = {
+        "accesshide",
+        "sr-only",
+        "visually-hidden",
+        "hidden",
+        "d-none",
+        "bulkselect",
+        "form-check-label",
+    }
+    return any(c in hidden_classes for c in classes)
+
+
+def _clean_section_title(raw_title: str) -> str:
+    """Remove Moodle bulk-select prefixes and duplicated consecutive titles."""
+    collapsed = re.sub(r"\s+", " ", raw_title).strip()
+    collapsed = re.sub(
+        r"^(?:\u9078\u53d6\u55ae\u5143|Select section)\s*",
+        "",
+        collapsed,
+        flags=re.IGNORECASE,
+    ).strip()
+    dup_match = re.match(r"^(.+?)\s+\1$", collapsed)
+    if dup_match:
+        collapsed = dup_match.group(1).strip()
+    return collapsed
+
+
 def extract_section_folder_name(section_el: Any, index: int) -> str:
-    """Extract an ordered, Windows-safe folder name for a Moodle course section."""
+    """Extract a clean, Windows-safe folder name for a Moodle course section."""
     raw_num = section_el.get("data-number")
     if raw_num is None:
         id_attr = section_el.get("id", "")
@@ -276,23 +312,14 @@ def extract_section_folder_name(section_el: Any, index: int) -> str:
     )
     title_text = ""
     if title_el is not None:
-        def _is_hidden_span(tag: Any) -> bool:
-            if tag.name != "span":
-                return False
-            classes = tag.get("class") or []
-            if isinstance(classes, str):
-                classes = classes.split()
-            return any(c in ("accesshide", "sr-only", "hidden") for c in classes)
-
         parts = [
             text.strip()
             for text in title_el.find_all(string=True)
-            if text.strip() and not any(_is_hidden_span(p) for p in text.parents)
+            if text.strip() and not any(_is_hidden_or_control(p) for p in text.parents)
         ]
-        title_text = " ".join(parts)
+        title_text = _clean_section_title(" ".join(parts))
 
-    clean_title = sanitize_name(title_text, fallback=f"Section_{num}")
-    return f"{num:02d}_{clean_title}"
+    return sanitize_name(title_text, fallback=f"Section_{num}")
 
 
 def is_downloadable_pluginfile(url: str) -> bool:
