@@ -30,9 +30,12 @@ ALLOWED_CLASSIFICATIONS = {"inprogress", "past", "future", "all"}
 AJAX_ENDPOINT = f"{BASE_URL}/lib/ajax/service.php"
 REQUEST_TIMEOUT = 20
 REQUEST_DELAY_SEC = 0.5
+MAX_REDIRECTS = 5
 DEFAULT_MAX_FILE_SIZE_MB = 512
-ENV_FILE = Path(".env")
-ENV_EXAMPLE_FILE = Path(".env.example")
+# Anchor .env paths to the script directory to prevent untrusted CWD hijacking (CWE-426)
+SCRIPT_DIR = Path(__file__).resolve().parent
+ENV_FILE = SCRIPT_DIR / ".env"
+ENV_EXAMPLE_FILE = SCRIPT_DIR / ".env.example"
 STATE_FILENAME = ".downloaded.json"
 DEFAULT_FOLDER_NAME = "Moodle_download"
 PLACEHOLDER_SESSION = "paste_your_MoodleSession_cookie_here"
@@ -194,15 +197,57 @@ def simplify_course_name(raw_name: str, fallback: str = "untitled") -> str:
     return sanitize_name(name, fallback=fallback)
 
 
+def is_login_url(url: str) -> bool:
+    """Return True if a URL points to an SSO or Moodle login page."""
+    lower = url.lower()
+    return "sso" in lower or "/login/" in lower
+
+
 def is_login_redirect(resp: requests.Response) -> bool:
     """Detect whether Moodle redirected the request to a login/SSO page."""
-    final_url = resp.url.lower()
-    if "sso" in final_url or "/login/" in final_url:
+    if is_login_url(resp.url):
         return True
     content_type = resp.headers.get("Content-Type", "").lower()
     if "text/html" in content_type and "loginform" in resp.text.lower():
         return True
     return False
+
+
+def safe_moodle_get(
+    session: requests.Session,
+    url: str,
+    *,
+    stream: bool = False,
+    expired_msg: str = "MoodleSession is invalid or expired.",
+    max_redirects: int = MAX_REDIRECTS,
+) -> requests.Response | None:
+    """Perform an HTTPS GET strictly pinned to moodle2.ntust.edu.tw, validating every 3xx hop BEFORE connecting (CWE-918)."""
+    current_url = url
+    for _ in range(max_redirects + 1):
+        if not is_allowed_moodle_url(current_url):
+            return None
+        resp = session.get(
+            current_url,
+            stream=stream,
+            allow_redirects=False,
+            timeout=REQUEST_TIMEOUT,
+        )
+        if 300 <= resp.status_code < 400 and "Location" in resp.headers:
+            next_url = urljoin(current_url, resp.headers["Location"])
+            resp.close()
+            if is_login_url(next_url):
+                raise SessionExpiredError(expired_msg)
+            if not is_allowed_moodle_url(next_url):
+                return None
+            current_url = next_url
+            continue
+
+        if is_login_redirect(resp):
+            resp.close()
+            raise SessionExpiredError(expired_msg)
+        return resp
+
+    return None
 
 
 def create_http_session(moodle_session: str) -> requests.Session:
@@ -229,21 +274,27 @@ def create_http_session(moodle_session: str) -> requests.Session:
 
 def fetch_sesskey_and_dashboard(session: requests.Session) -> tuple[str, str]:
     """Fetch /my/courses.php, verify session validity, and extract sesskey."""
-    resp = session.get(f"{BASE_URL}/my/courses.php", timeout=REQUEST_TIMEOUT)
-    if is_login_redirect(resp) or resp.status_code >= 400:
-        raise SessionExpiredError(
-            "MoodleSession is invalid or expired. Please log in to moodle2.ntust.edu.tw again and update .env."
-        )
+    expired_msg = (
+        "MoodleSession is invalid or expired. Please log in to moodle2.ntust.edu.tw again and update .env."
+    )
+    resp = safe_moodle_get(session, f"{BASE_URL}/my/courses.php", expired_msg=expired_msg)
+    if resp is None or resp.status_code >= 400:
+        if resp is not None:
+            resp.close()
+        raise SessionExpiredError(expired_msg)
 
-    match = re.search(r'"sesskey"\s*:\s*"([A-Za-z0-9]+)"', resp.text)
+    html = resp.text
+    resp.close()
+
+    match = re.search(r'"sesskey"\s*:\s*"([A-Za-z0-9]+)"', html)
     if not match:
-        match = re.search(r"sesskey=([A-Za-z0-9]+)", resp.text)
+        match = re.search(r"sesskey=([A-Za-z0-9]+)", html)
     if not match:
         raise SessionExpiredError(
             "Could not extract sesskey from the page. MoodleSession may have expired or the page layout changed."
         )
 
-    return match.group(1), resp.text
+    return match.group(1), html
 
 
 def fetch_courses(
@@ -278,6 +329,7 @@ def fetch_courses(
             AJAX_ENDPOINT,
             params=params,
             json=payload,
+            allow_redirects=False,
             timeout=REQUEST_TIMEOUT,
         )
         data = resp.json()
@@ -461,13 +513,20 @@ def extract_subpage_pluginfiles(session: requests.Session, subpage_url: str) -> 
     if not is_allowed_moodle_url(subpage_url):
         return []
     time.sleep(REQUEST_DELAY_SEC)
-    resp = session.get(subpage_url, timeout=REQUEST_TIMEOUT)
-    if is_login_redirect(resp):
-        raise SessionExpiredError("MoodleSession expired while scanning subpage.")
-    if not is_allowed_moodle_url(resp.url) or resp.status_code >= 400:
+    resp = safe_moodle_get(
+        session,
+        subpage_url,
+        expired_msg="MoodleSession expired while scanning subpage.",
+    )
+    if resp is None or resp.status_code >= 400:
+        if resp is not None:
+            resp.close()
         return []
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    html = resp.text
+    resp.close()
+
+    soup = BeautifulSoup(html, "html.parser")
     found: list[str] = []
     seen: set[str] = set()
     for tag in soup.select("a[href]"):
@@ -511,14 +570,20 @@ def collect_course_resources(session: requests.Session, course_url: str) -> list
     if not is_allowed_moodle_url(course_url):
         return []
     time.sleep(REQUEST_DELAY_SEC)
-    resp = session.get(course_url, timeout=REQUEST_TIMEOUT)
-    if is_login_redirect(resp):
-        raise SessionExpiredError("MoodleSession expired while scanning course page.")
-    if not is_allowed_moodle_url(resp.url):
+    resp = safe_moodle_get(
+        session,
+        course_url,
+        expired_msg="MoodleSession expired while scanning course page.",
+    )
+    if resp is None:
         return []
-    resp.raise_for_status()
+    try:
+        resp.raise_for_status()
+        html = resp.text
+    finally:
+        resp.close()
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(html, "html.parser")
     resources: list[dict[str, str]] = []
     seen: set[str] = set()
 
@@ -611,28 +676,33 @@ def download_resource(
     if not is_allowed_moodle_url(url):
         return None
     time.sleep(REQUEST_DELAY_SEC)
-    resp = session.get(url, stream=True, allow_redirects=True, timeout=REQUEST_TIMEOUT)
+    resp = safe_moodle_get(
+        session,
+        url,
+        stream=True,
+        expired_msg="MoodleSession expired while downloading file.",
+    )
+    if resp is None:
+        return None
     try:
-        if is_login_redirect(resp):
-            raise SessionExpiredError("MoodleSession expired while downloading file.")
-        if not is_allowed_moodle_url(resp.url):
-            return None
         resp.raise_for_status()
 
         content_type = resp.headers.get("Content-Type", "").lower()
         if "text/html" in content_type:
             html_body = resp.text
-            embedded_url = find_embedded_file_url(html_body, resp.url)
+            page_url = resp.url
             resp.close()
+            embedded_url = find_embedded_file_url(html_body, page_url)
             if not embedded_url or not is_allowed_moodle_url(embedded_url):
                 return None
             time.sleep(REQUEST_DELAY_SEC)
-            resp = session.get(
-                embedded_url, stream=True, allow_redirects=True, timeout=REQUEST_TIMEOUT
+            resp = safe_moodle_get(
+                session,
+                embedded_url,
+                stream=True,
+                expired_msg="MoodleSession expired while downloading file.",
             )
-            if is_login_redirect(resp):
-                raise SessionExpiredError("MoodleSession expired while downloading file.")
-            if not is_allowed_moodle_url(resp.url):
+            if resp is None:
                 return None
             resp.raise_for_status()
             if "text/html" in resp.headers.get("Content-Type", "").lower():
@@ -645,7 +715,7 @@ def download_resource(
 
         filename = parse_filename_from_response(resp, url)
         if dry_run:
-            return course_dir / filename
+            return ensure_within_directory(course_dir, course_dir / filename)
 
         course_dir.mkdir(parents=True, exist_ok=True)
         target_path = ensure_within_directory(course_dir, unique_target_path(course_dir, filename))
@@ -672,7 +742,8 @@ def download_resource(
                     pass
             raise
     finally:
-        resp.close()
+        if resp is not None:
+            resp.close()
 
 
 def load_state(state_path: Path) -> dict[str, Any]:
@@ -686,12 +757,14 @@ def load_state(state_path: Path) -> dict[str, Any]:
 
 
 def save_state(state_path: Path, state: dict[str, Any]) -> None:
-    """Persist downloaded resource records cleanly in UTF-8 JSON."""
+    """Atomically persist downloaded resource records cleanly in UTF-8 JSON."""
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(
+    tmp_path = state_path.with_name(state_path.name + ".tmp")
+    tmp_path.write_text(
         json.dumps(state, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    tmp_path.replace(state_path)
 
 
 def parse_args() -> argparse.Namespace:
