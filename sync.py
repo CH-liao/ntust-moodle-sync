@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import getpass
 import json
 import os
 from pathlib import Path
@@ -24,15 +25,24 @@ from dotenv import load_dotenv
 import requests
 
 BASE_URL = "https://moodle2.ntust.edu.tw"
+ALLOWED_HOST = "moodle2.ntust.edu.tw"
+ALLOWED_CLASSIFICATIONS = {"inprogress", "past", "future", "all"}
 AJAX_ENDPOINT = f"{BASE_URL}/lib/ajax/service.php"
 REQUEST_TIMEOUT = 20
 REQUEST_DELAY_SEC = 0.5
+DEFAULT_MAX_FILE_SIZE_MB = 512
 ENV_FILE = Path(".env")
 ENV_EXAMPLE_FILE = Path(".env.example")
 STATE_FILENAME = ".downloaded.json"
 DEFAULT_FOLDER_NAME = "Moodle_download"
 PLACEHOLDER_SESSION = "paste_your_MoodleSession_cookie_here"
 INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+INVALID_SESSION_CHARS = re.compile(r"[\r\n\x00-\x1f\x7f\s]")
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
 
 
 class SessionExpiredError(RuntimeError):
@@ -64,6 +74,28 @@ def get_default_download_dir() -> Path:
     return get_desktop_dir() / DEFAULT_FOLDER_NAME
 
 
+def is_allowed_moodle_url(url: str) -> bool:
+    """Strictly allow only HTTPS URLs hosted on moodle2.ntust.edu.tw (prevents SSRF / external downloads)."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return False
+    if (parsed.hostname or "").lower() != ALLOWED_HOST:
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    return True
+
+
+def validate_session_cookie(raw_value: str) -> str:
+    """Reject newlines/control/whitespace chars to prevent .env line injection (CWE-93) and header injection."""
+    cleaned = raw_value.strip()
+    if not cleaned or INVALID_SESSION_CHARS.search(cleaned):
+        raise ValueError("MOODLE_SESSION contains invalid whitespace or control/newline characters.")
+    return cleaned
+
+
 def ensure_env_and_session() -> str:
     """Load MOODLE_SESSION from .env, or guide first-time setup on a new PC."""
     if not ENV_FILE.exists():
@@ -83,42 +115,63 @@ def ensure_env_and_session() -> str:
     moodle_session = os.getenv("MOODLE_SESSION", "").strip()
 
     if moodle_session and moodle_session != PLACEHOLDER_SESSION:
-        return moodle_session
+        try:
+            return validate_session_cookie(moodle_session)
+        except ValueError as exc:
+            print(f"[Config Error] {exc}", file=sys.stderr)
+            return ""
 
     if not sys.stdin.isatty():
         return ""
 
     print("MOODLE_SESSION is not configured yet (e.g., on a newly cloned machine).")
     print("Log in to https://moodle2.ntust.edu.tw, press F12 -> Application -> Cookies, and copy MoodleSession.")
-    entered = input("Paste MoodleSession here (or press Enter to exit and edit .env manually): ").strip()
+    try:
+        entered = getpass.getpass(
+            "Paste MoodleSession here (input hidden; press Enter to exit and edit .env manually): "
+        ).strip()
+    except (EOFError, OSError):
+        entered = input("Paste MoodleSession here (or press Enter to exit and edit .env manually): ").strip()
     if not entered:
         return ""
 
-    update_env_session(entered)
-    return entered
+    try:
+        validated = validate_session_cookie(entered)
+    except ValueError as exc:
+        print(f"[Input Error] {exc}", file=sys.stderr)
+        return ""
+
+    update_env_session(validated)
+    return validated
 
 
 def update_env_session(new_session: str) -> None:
-    """Persist MOODLE_SESSION into local .env without touching other settings."""
+    """Persist a validated MOODLE_SESSION into local .env without touching other settings."""
+    safe_session = validate_session_cookie(new_session)
     lines = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
     updated = False
     out_lines: list[str] = []
     for line in lines:
         if line.strip().startswith("MOODLE_SESSION="):
-            out_lines.append(f"MOODLE_SESSION={new_session}")
+            out_lines.append(f"MOODLE_SESSION={safe_session}")
             updated = True
         else:
             out_lines.append(line)
     if not updated:
-        out_lines.insert(0, f"MOODLE_SESSION={new_session}")
+        out_lines.insert(0, f"MOODLE_SESSION={safe_session}")
     ENV_FILE.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
 
 def sanitize_name(name: str, fallback: str = "untitled") -> str:
-    """Return a Windows-safe file or folder name."""
+    """Return a Windows-safe file or folder name, blocking reserved device names (CWE-22)."""
     cleaned = INVALID_WIN_CHARS.sub("_", name).strip().strip(".")
     cleaned = re.sub(r"\s+", " ", cleaned)
-    return cleaned[:150] if cleaned else fallback
+    if not cleaned:
+        return fallback
+    base_upper = cleaned.split(".")[0].strip().upper()
+    if base_upper in WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned[:150]
 
 
 def simplify_course_name(raw_name: str, fallback: str = "untitled") -> str:
@@ -167,8 +220,9 @@ def create_http_session(moodle_session: str) -> requests.Session:
     session.cookies.set(
         "MoodleSession",
         moodle_session.strip(),
-        domain="moodle2.ntust.edu.tw",
+        domain=ALLOWED_HOST,
         path="/",
+        secure=True,
     )
     return session
 
@@ -231,11 +285,14 @@ def fetch_courses(
             raw_courses = data[0].get("data", {}).get("courses", [])
             for c in raw_courses:
                 view_url = c.get("viewurl") or f"{BASE_URL}/course/view.php?id={c['id']}"
+                resolved_course_url = urljoin(BASE_URL, view_url)
+                if not is_allowed_moodle_url(resolved_course_url):
+                    continue
                 courses.append(
                     {
                         "id": str(c.get("id", "")),
                         "name": c.get("fullname") or c.get("shortname") or f"course_{c.get('id')}",
-                        "url": urljoin(BASE_URL, view_url),
+                        "url": resolved_course_url,
                     }
                 )
             if courses:
@@ -248,7 +305,7 @@ def fetch_courses(
     for anchor in soup.select('a[href*="course/view.php?id="]'):
         href = anchor.get("href", "")
         full_url = urljoin(BASE_URL, href).split("#")[0]
-        if full_url in seen_urls:
+        if not is_allowed_moodle_url(full_url) or full_url in seen_urls:
             continue
         seen_urls.add(full_url)
         label = anchor.get_text(" ", strip=True) or full_url.split("id=")[-1]
@@ -389,21 +446,25 @@ def extract_section_folder_name(section_el: Any, index: int) -> str:
 
 
 def is_downloadable_pluginfile(url: str) -> bool:
-    """Filter out UI icons/avatars and keep real course file attachments."""
+    """Allow only HTTPS moodle2.ntust.edu.tw pluginfile attachments, filtering UI icons/avatars."""
+    if not is_allowed_moodle_url(url):
+        return False
     lower = url.lower()
-    if "pluginfile.php" not in lower:
+    if "/pluginfile.php/" not in lower:
         return False
     ignored_markers = ("/user/icon/", "/theme/", "/course/overviewfiles/")
     return not any(marker in lower for marker in ignored_markers)
 
 
 def extract_subpage_pluginfiles(session: requests.Session, subpage_url: str) -> list[str]:
-    """Fetch a folder or assignment subpage and extract attached pluginfile URLs."""
+    """Fetch a folder or assignment subpage on Moodle and extract attached pluginfile URLs."""
+    if not is_allowed_moodle_url(subpage_url):
+        return []
     time.sleep(REQUEST_DELAY_SEC)
     resp = session.get(subpage_url, timeout=REQUEST_TIMEOUT)
     if is_login_redirect(resp):
         raise SessionExpiredError("MoodleSession expired while scanning subpage.")
-    if resp.status_code >= 400:
+    if not is_allowed_moodle_url(resp.url) or resp.status_code >= 400:
         return []
 
     soup = BeautifulSoup(resp.text, "html.parser")
@@ -431,9 +492,11 @@ def scan_container_resources(
     for tag in container.select("a[href]"):
         href = tag.get("href", "")
         full = urljoin(BASE_URL, href)
-        if "mod/resource/view.php" in full:
+        if not is_allowed_moodle_url(full):
+            continue
+        if "/mod/resource/view.php" in full:
             add_unique_resource(resources, seen, full, section_name)
-        elif "mod/folder/view.php" in full or "mod/assign/view.php" in full:
+        elif "/mod/folder/view.php" in full or "/mod/assign/view.php" in full:
             add_unique_url(subpages, seen_subpages, full)
         elif is_downloadable_pluginfile(full):
             add_unique_resource(resources, seen, full, section_name)
@@ -445,10 +508,14 @@ def scan_container_resources(
 
 def collect_course_resources(session: requests.Session, course_url: str) -> list[dict[str, str]]:
     """Scan a course page by section (e.g., week dates) for downloadable resources."""
+    if not is_allowed_moodle_url(course_url):
+        return []
     time.sleep(REQUEST_DELAY_SEC)
     resp = session.get(course_url, timeout=REQUEST_TIMEOUT)
     if is_login_redirect(resp):
         raise SessionExpiredError("MoodleSession expired while scanning course page.")
+    if not is_allowed_moodle_url(resp.url):
+        return []
     resp.raise_for_status()
 
     soup = BeautifulSoup(resp.text, "html.parser")
@@ -502,7 +569,7 @@ def find_embedded_file_url(html: str, page_url: str) -> str | None:
         for node in soup.select(selector):
             candidate = node.get("href") or node.get("data") or node.get("src") or ""
             full = urljoin(page_url, candidate)
-            if "pluginfile.php" in full:
+            if is_downloadable_pluginfile(full):
                 return full
     return None
 
@@ -522,18 +589,34 @@ def unique_target_path(directory: Path, filename: str) -> Path:
         counter += 1
 
 
+def ensure_within_directory(base_dir: Path, target_path: Path) -> Path:
+    """Ensure target_path resolves strictly inside base_dir (defense-in-depth against path traversal, CWE-22)."""
+    resolved_base = base_dir.resolve()
+    resolved_target = target_path.resolve()
+    try:
+        resolved_target.relative_to(resolved_base)
+    except ValueError as exc:
+        raise ValueError(f"Blocked path traversal outside {resolved_base}: {resolved_target}") from exc
+    return resolved_target
+
+
 def download_resource(
     session: requests.Session,
     url: str,
     course_dir: Path,
     dry_run: bool = False,
+    max_file_size_bytes: int = DEFAULT_MAX_FILE_SIZE_MB * 1024 * 1024,
 ) -> Path | None:
-    """Resolve and stream-download a single Moodle resource into course_dir."""
+    """Resolve and stream-download a single Moodle resource into course_dir with host, path, and size guards."""
+    if not is_allowed_moodle_url(url):
+        return None
     time.sleep(REQUEST_DELAY_SEC)
     resp = session.get(url, stream=True, allow_redirects=True, timeout=REQUEST_TIMEOUT)
     try:
         if is_login_redirect(resp):
             raise SessionExpiredError("MoodleSession expired while downloading file.")
+        if not is_allowed_moodle_url(resp.url):
+            return None
         resp.raise_for_status()
 
         content_type = resp.headers.get("Content-Type", "").lower()
@@ -541,7 +624,7 @@ def download_resource(
             html_body = resp.text
             embedded_url = find_embedded_file_url(html_body, resp.url)
             resp.close()
-            if not embedded_url:
+            if not embedded_url or not is_allowed_moodle_url(embedded_url):
                 return None
             time.sleep(REQUEST_DELAY_SEC)
             resp = session.get(
@@ -549,24 +632,45 @@ def download_resource(
             )
             if is_login_redirect(resp):
                 raise SessionExpiredError("MoodleSession expired while downloading file.")
+            if not is_allowed_moodle_url(resp.url):
+                return None
             resp.raise_for_status()
             if "text/html" in resp.headers.get("Content-Type", "").lower():
                 return None
+
+        raw_content_length = resp.headers.get("Content-Length", "").strip()
+        if raw_content_length.isdigit() and int(raw_content_length) > max_file_size_bytes:
+            print(f"  [Skipped] File exceeds size limit ({max_file_size_bytes // (1024 * 1024)} MB): {url}")
+            return None
 
         filename = parse_filename_from_response(resp, url)
         if dry_run:
             return course_dir / filename
 
         course_dir.mkdir(parents=True, exist_ok=True)
-        target_path = unique_target_path(course_dir, filename)
-        temp_path = target_path.with_suffix(target_path.suffix + ".part")
+        target_path = ensure_within_directory(course_dir, unique_target_path(course_dir, filename))
+        temp_path = ensure_within_directory(course_dir, target_path.with_suffix(target_path.suffix + ".part"))
 
-        with temp_path.open("wb") as fh:
-            for chunk in resp.iter_content(chunk_size=65536):
-                if chunk:
-                    fh.write(chunk)
-        temp_path.replace(target_path)
-        return target_path
+        downloaded_bytes = 0
+        try:
+            with temp_path.open("wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        downloaded_bytes += len(chunk)
+                        if downloaded_bytes > max_file_size_bytes:
+                            raise ValueError(
+                                f"File exceeded maximum allowed size ({max_file_size_bytes // (1024 * 1024)} MB)."
+                            )
+                        fh.write(chunk)
+            temp_path.replace(target_path)
+            return target_path
+        except Exception:
+            if temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+            raise
     finally:
         resp.close()
 
@@ -618,7 +722,23 @@ def main() -> int:
 
     custom_dir = os.getenv("DOWNLOAD_DIR", "").strip()
     download_root = Path(custom_dir).expanduser() if custom_dir else get_default_download_dir()
-    classification = os.getenv("COURSE_CLASSIFICATION", "inprogress").strip() or "inprogress"
+    classification = os.getenv("COURSE_CLASSIFICATION", "inprogress").strip().lower() or "inprogress"
+    if classification not in ALLOWED_CLASSIFICATIONS:
+        print(
+            f"[Config Warning] Invalid COURSE_CLASSIFICATION '{classification}'; falling back to 'inprogress'.",
+            file=sys.stderr,
+        )
+        classification = "inprogress"
+
+    raw_max_mb = os.getenv("MAX_FILE_SIZE_MB", "").strip()
+    try:
+        max_file_size_mb = int(raw_max_mb) if raw_max_mb else DEFAULT_MAX_FILE_SIZE_MB
+        if max_file_size_mb <= 0:
+            max_file_size_mb = DEFAULT_MAX_FILE_SIZE_MB
+    except ValueError:
+        max_file_size_mb = DEFAULT_MAX_FILE_SIZE_MB
+    max_file_size_bytes = max_file_size_mb * 1024 * 1024
+
     state_path = download_root / STATE_FILENAME
 
     if not args.dry_run:
@@ -678,14 +798,18 @@ def main() -> int:
 
             try:
                 saved_path = download_resource(
-                    session, res_url, target_dir, dry_run=args.dry_run
+                    session,
+                    res_url,
+                    target_dir,
+                    dry_run=args.dry_run,
+                    max_file_size_bytes=max_file_size_bytes,
                 )
             except SessionExpiredError as exc:
                 print(f"\n[Aborted] {exc}", file=sys.stderr)
                 if not args.dry_run:
                     save_state(state_path, state)
                 return 1
-            except requests.RequestException as exc:
+            except (requests.RequestException, ValueError, OSError) as exc:
                 print(f"  [Failed] {res_url} -> {exc}")
                 continue
 
