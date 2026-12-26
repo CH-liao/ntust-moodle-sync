@@ -11,12 +11,15 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
+import warnings
 from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -79,12 +82,16 @@ def get_default_download_dir() -> Path:
 
 def is_allowed_moodle_url(url: str) -> bool:
     """Strictly allow only HTTPS URLs hosted on moodle2.ntust.edu.tw (prevents SSRF / external downloads)."""
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
     if parsed.scheme != "https":
         return False
     if (parsed.hostname or "").lower() != ALLOWED_HOST:
         return False
-    if parsed.port not in (None, 443):
+    if port not in (None, 443):
         return False
     if parsed.username is not None or parsed.password is not None:
         return False
@@ -92,77 +99,82 @@ def is_allowed_moodle_url(url: str) -> bool:
 
 
 def validate_session_cookie(raw_value: str) -> str:
-    """Reject newlines/control/whitespace chars to prevent .env line injection (CWE-93) and header injection."""
+    """Validate the cookie before passing it to the HTTP session."""
     cleaned = raw_value.strip()
-    if not cleaned or INVALID_SESSION_CHARS.search(cleaned):
-        raise ValueError("MOODLE_SESSION contains invalid whitespace or control/newline characters.")
+    if not cleaned or not cleaned.isascii() or ";" in cleaned or INVALID_SESSION_CHARS.search(cleaned):
+        raise ValueError("Invalid MOODLE_SESSION value.")
     return cleaned
 
 
-def ensure_env_and_session() -> str:
-    """Load MOODLE_SESSION from .env, or guide first-time setup on a new PC."""
-    if not ENV_FILE.exists():
-        if ENV_EXAMPLE_FILE.exists():
-            ENV_FILE.write_text(
-                ENV_EXAMPLE_FILE.read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-        else:
-            ENV_FILE.write_text(
-                f"MOODLE_SESSION={PLACEHOLDER_SESSION}\n"
-                "COURSE_CLASSIFICATION=inprogress\n",
-                encoding="utf-8",
-            )
+def protect_session(value: bytes, *, decrypt: bool = False) -> bytes:
+    """Use Windows DPAPI under the current user, without showing a UI."""
+    import ctypes
 
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+    crypt32 = ctypes.WinDLL("crypt32.dll", use_last_error=True)
+    operation = crypt32.CryptUnprotectData if decrypt else crypt32.CryptProtectData
+    buffer = ctypes.create_string_buffer(value)
+    source = Blob(len(value), ctypes.addressof(buffer))
+    result = Blob()
+    # CRYPTPROTECT_UI_FORBIDDEN, no machine-wide access.
+    if not operation(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        ctypes.memset(result.data, 0, result.size)
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(result.data))
+
+
+def ensure_env_and_session(*, dry_run: bool = False) -> str:
+    """Keep legacy .env settings readable without writing a plaintext cookie."""
+    if not dry_run and not ENV_FILE.exists():
+        template = (
+            ENV_EXAMPLE_FILE.read_text(encoding="utf-8")
+            if ENV_EXAMPLE_FILE.exists()
+            else f"MOODLE_SESSION={PLACEHOLDER_SESSION}\nCOURSE_CLASSIFICATION=inprogress\n"
+        )
+        with ENV_FILE.open("x", encoding="utf-8") as env:
+            env.write(template)
+
+    supplied = os.getenv("MOODLE_SESSION", "").strip()
     load_dotenv(dotenv_path=ENV_FILE, override=True)
-    moodle_session = os.getenv("MOODLE_SESSION", "").strip()
-
-    if moodle_session and moodle_session != PLACEHOLDER_SESSION:
-        try:
-            return validate_session_cookie(moodle_session)
-        except ValueError as exc:
-            print(f"[Config Error] {exc}", file=sys.stderr)
+    configured = os.getenv("MOODLE_SESSION", "").strip()
+    if not configured or configured == PLACEHOLDER_SESSION:
+        configured = supplied
+    cache = ENV_FILE.with_name(".env.session.dpapi")
+    try:
+        if configured and configured != PLACEHOLDER_SESSION:
+            return validate_session_cookie(configured)
+        if sys.platform == "win32" and cache.is_file():
+            try:
+                return validate_session_cookie(protect_session(cache.read_bytes(), decrypt=True).decode())
+            except (OSError, ValueError):
+                print("[Warning] Cannot read the protected cookie. The existing file will be kept.", file=sys.stderr)
+        if not sys.stdin.isatty():
             return ""
 
-    if not sys.stdin.isatty():
+        print("Log in to https://moodle2.ntust.edu.tw, press F12 -> Application -> Cookies, and copy MoodleSession.")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            entered = getpass.getpass("Paste MoodleSession here (input hidden; press Enter to exit): ")
+        if not entered:
+            return ""
+        cookie = validate_session_cookie(entered)
+    except (EOFError, OSError, ValueError, getpass.GetPassWarning):
+        print("[Error] Invalid cookie or hidden input unavailable.", file=sys.stderr)
         return ""
 
-    print("MOODLE_SESSION is not configured yet (e.g., on a newly cloned machine).")
-    print("Log in to https://moodle2.ntust.edu.tw, press F12 -> Application -> Cookies, and copy MoodleSession.")
-    try:
-        entered = getpass.getpass(
-            "Paste MoodleSession here (input hidden; press Enter to exit and edit .env manually): "
-        ).strip()
-    except (EOFError, OSError):
-        entered = input("Paste MoodleSession here (or press Enter to exit and edit .env manually): ").strip()
-    if not entered:
-        return ""
-
-    try:
-        validated = validate_session_cookie(entered)
-    except ValueError as exc:
-        print(f"[Input Error] {exc}", file=sys.stderr)
-        return ""
-
-    update_env_session(validated)
-    return validated
-
-
-def update_env_session(new_session: str) -> None:
-    """Persist a validated MOODLE_SESSION into local .env without touching other settings."""
-    safe_session = validate_session_cookie(new_session)
-    lines = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
-    updated = False
-    out_lines: list[str] = []
-    for line in lines:
-        if line.strip().startswith("MOODLE_SESSION="):
-            out_lines.append(f"MOODLE_SESSION={safe_session}")
-            updated = True
-        else:
-            out_lines.append(line)
-    if not updated:
-        out_lines.insert(0, f"MOODLE_SESSION={safe_session}")
-    ENV_FILE.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    if not dry_run and sys.platform == "win32" and not cache.exists():
+        try:
+            encrypted = protect_session(cookie.encode())
+            with cache.open("xb") as output:
+                output.write(encrypted)
+        except OSError:
+            print("[Warning] Could not save the cookie securely. Using it for this run only.", file=sys.stderr)
+    return cookie
 
 
 def sanitize_name(name: str, fallback: str = "untitled") -> str:
@@ -275,7 +287,7 @@ def create_http_session(moodle_session: str) -> requests.Session:
 def fetch_sesskey_and_dashboard(session: requests.Session) -> tuple[str, str]:
     """Fetch /my/courses.php, verify session validity, and extract sesskey."""
     expired_msg = (
-        "MoodleSession is invalid or expired. Please log in to moodle2.ntust.edu.tw again and update .env."
+        "MoodleSession is invalid or expired. Log in again and refresh the cookie as described in README.md."
     )
     resp = safe_moodle_get(session, f"{BASE_URL}/my/courses.php", expired_msg=expired_msg)
     if resp is None or resp.status_code >= 400:
@@ -710,7 +722,7 @@ def download_resource(
 
         raw_content_length = resp.headers.get("Content-Length", "").strip()
         if raw_content_length.isdigit() and int(raw_content_length) > max_file_size_bytes:
-            print(f"  [Skipped] File exceeds size limit ({max_file_size_bytes // (1024 * 1024)} MB): {url}")
+            print(f"  [Skipped] File exceeds size limit ({max_file_size_bytes // (1024 * 1024)} MB)")
             return None
 
         filename = parse_filename_from_response(resp, url)
@@ -719,11 +731,12 @@ def download_resource(
 
         course_dir.mkdir(parents=True, exist_ok=True)
         target_path = ensure_within_directory(course_dir, unique_target_path(course_dir, filename))
-        temp_path = ensure_within_directory(course_dir, target_path.with_suffix(target_path.suffix + ".part"))
+        temp_path = None
 
         downloaded_bytes = 0
         try:
-            with temp_path.open("wb") as fh:
+            with tempfile.NamedTemporaryFile(dir=course_dir, suffix=".part", delete=False) as fh:
+                temp_path = Path(fh.name)
                 for chunk in resp.iter_content(chunk_size=65536):
                     if chunk:
                         downloaded_bytes += len(chunk)
@@ -734,8 +747,8 @@ def download_resource(
                         fh.write(chunk)
             temp_path.replace(target_path)
             return target_path
-        except Exception:
-            if temp_path.exists():
+        except BaseException:
+            if temp_path is not None:
                 try:
                     temp_path.unlink()
                 except OSError:
@@ -750,21 +763,27 @@ def load_state(state_path: Path) -> dict[str, Any]:
     """Load previously downloaded resource records."""
     if not state_path.exists():
         return {}
-    try:
-        return json.loads(state_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        raise ValueError("Invalid sync state.")
+    return state
 
 
 def save_state(state_path: Path, state: dict[str, Any]) -> None:
     """Atomically persist downloaded resource records cleanly in UTF-8 JSON."""
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = state_path.with_name(state_path.name + ".tmp")
-    tmp_path.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    tmp_path.replace(state_path)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=state_path.parent, suffix=".tmp", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(state, tmp, ensure_ascii=False, indent=2)
+        tmp_path.replace(state_path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def parse_args() -> argparse.Namespace:
@@ -788,9 +807,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     """Run the Moodle course resource sync workflow."""
     args = parse_args()
-    moodle_session = ensure_env_and_session()
+    moodle_session = ensure_env_and_session(dry_run=args.dry_run)
     if not moodle_session:
-        print("[Error] Please set a valid MOODLE_SESSION in .env first.", file=sys.stderr)
+        print("[Error] Provide MOODLE_SESSION or run in a terminal that supports hidden input.", file=sys.stderr)
         return 1
 
     custom_dir = os.getenv("DOWNLOAD_DIR", "").strip()
@@ -798,7 +817,7 @@ def main() -> int:
     classification = os.getenv("COURSE_CLASSIFICATION", "inprogress").strip().lower() or "inprogress"
     if classification not in ALLOWED_CLASSIFICATIONS:
         print(
-            f"[Config Warning] Invalid COURSE_CLASSIFICATION '{classification}'; falling back to 'inprogress'.",
+            "[Config Warning] Invalid COURSE_CLASSIFICATION; falling back to 'inprogress'.",
             file=sys.stderr,
         )
         classification = "inprogress"
@@ -817,10 +836,15 @@ def main() -> int:
     if not args.dry_run:
         download_root.mkdir(parents=True, exist_ok=True)
 
-    print(f"Target directory: {download_root}")
+    print(f"Target directory: {download_root.name}")
 
     session = create_http_session(moodle_session)
-    state = {} if args.force else load_state(state_path)
+    try:
+        ensure_within_directory(download_root, state_path)
+        state = load_state(state_path)
+    except (OSError, ValueError):
+        print("[Error] Cannot read .downloaded.json. Check or back up the file before retrying.", file=sys.stderr)
+        return 1
 
     print("Verifying MOODLE_SESSION and fetching enrolled courses...")
     try:
@@ -829,8 +853,8 @@ def main() -> int:
     except SessionExpiredError as exc:
         print(f"[Auth Error] {exc}", file=sys.stderr)
         return 1
-    except requests.RequestException as exc:
-        print(f"[Connection Error] Failed to reach moodle2.ntust.edu.tw: {exc}", file=sys.stderr)
+    except (requests.RequestException, ValueError) as exc:
+        print(f"[Connection Error] Failed to reach moodle2.ntust.edu.tw: {type(exc).__name__}", file=sys.stderr)
         return 1
 
     if not courses:
@@ -853,8 +877,8 @@ def main() -> int:
             if not args.dry_run:
                 save_state(state_path, state)
             return 1
-        except requests.RequestException as exc:
-            print(f"  [Skipped] Failed to load course page: {exc}")
+        except (requests.RequestException, ValueError) as exc:
+            print(f"  [Skipped] Failed to load course page: {type(exc).__name__}")
             continue
 
         if not resources:
@@ -863,13 +887,16 @@ def main() -> int:
 
         for item in resources:
             res_url = item["url"]
-            if res_url in state:
+            # Match older URL keys while keeping new resource URLs out of local state.
+            key = res_url if res_url in state else "sha256:" + hashlib.sha256(res_url.encode()).hexdigest()
+            if not args.force and key in state:
                 skip_count += 1
                 continue
 
             target_dir = course_dir / item["section"] if item["section"] else course_dir
 
             try:
+                ensure_within_directory(download_root, target_dir)
                 saved_path = download_resource(
                     session,
                     res_url,
@@ -883,7 +910,7 @@ def main() -> int:
                     save_state(state_path, state)
                 return 1
             except (requests.RequestException, ValueError, OSError) as exc:
-                print(f"  [Failed] {res_url} -> {exc}")
+                print(f"  [Failed] Could not download resource: {type(exc).__name__}")
                 continue
 
             if saved_path is None:
@@ -891,10 +918,10 @@ def main() -> int:
 
             new_count += 1
             tag = "[Would Download]" if args.dry_run else "[Downloaded]"
-            print(f"  {tag} {saved_path}")
+            print(f"  {tag} {saved_path.relative_to(download_root.resolve())}")
 
             if not args.dry_run:
-                state[res_url] = {
+                state[key] = {
                     "course": course["name"],
                     "section": item["section"],
                     "filename": saved_path.name,

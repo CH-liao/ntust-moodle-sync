@@ -12,9 +12,15 @@ if not exist ".venv\Scripts\python.exe" (
         pause
         exit /b 1
     )
-    ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+    ".venv\Scripts\python.exe" -c "import sys; sys.exit(sys.version_info < (3, 11, 5))"
     if errorlevel 1 (
-        echo [Error] Failed to install packages from requirements.txt.
+        echo [Warning] Upgrade to Python 3.11.5+ for the security-patched, hash-checked dependencies.
+        ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+    ) else (
+        ".venv\Scripts\python.exe" -m pip install -r requirements.lock
+    )
+    if errorlevel 1 (
+        echo [Error] Failed to install dependencies.
         pause
         exit /b 1
     )
