@@ -16,6 +16,8 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
 import sys
 import tempfile
 import time
@@ -153,21 +155,12 @@ def ensure_env_and_session(*, dry_run: bool = False) -> str:
                 return validate_session_cookie(protect_session(cache.read_bytes(), decrypt=True).decode())
             except (OSError, ValueError):
                 print("[Warning] Cannot read the protected cookie. The existing file will be kept.", file=sys.stderr)
-        if not sys.stdin.isatty():
-            return ""
-
-        print("Log in to https://moodle2.ntust.edu.tw, press F12 -> Application -> Cookies, and copy MoodleSession.")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            entered = getpass.getpass("Paste MoodleSession here (input hidden; press Enter to exit): ")
-        if not entered:
-            return ""
-        cookie = validate_session_cookie(entered)
-    except (EOFError, OSError, ValueError, getpass.GetPassWarning):
-        print("[Error] Invalid cookie or hidden input unavailable.", file=sys.stderr)
+    except ValueError:
+        print("[Error] Invalid configured cookie.", file=sys.stderr)
         return ""
 
-    if not dry_run and sys.platform == "win32" and not cache.exists():
+    cookie = prompt_session()
+    if cookie and not dry_run and sys.platform == "win32" and not cache.exists():
         try:
             encrypted = protect_session(cookie.encode())
             with cache.open("xb") as output:
@@ -175,6 +168,55 @@ def ensure_env_and_session(*, dry_run: bool = False) -> str:
         except OSError:
             print("[Warning] Could not save the cookie securely. Using it for this run only.", file=sys.stderr)
     return cookie
+
+
+def prompt_session() -> str:
+    if not sys.stdin.isatty():
+        return ""
+    try:
+        print("Log in to https://moodle2.ntust.edu.tw, press F12 -> Application -> Cookies, and copy MoodleSession.")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            entered = getpass.getpass("Paste MoodleSession here (input hidden; press Enter to exit): ")
+        if not entered:
+            return ""
+        return validate_session_cookie(entered)
+    except (EOFError, OSError, ValueError, getpass.GetPassWarning):
+        print("[Error] Invalid cookie or hidden input unavailable.", file=sys.stderr)
+        return ""
+
+
+def expired_cache(cookie: str) -> bytes | None:
+    """Only offer renewal for a readable cache belonging to this Windows user."""
+    if sys.platform != "win32" or not sys.stdin.isatty():
+        return None
+    if os.getenv("MOODLE_SESSION", "").strip() not in ("", PLACEHOLDER_SESSION):
+        return None
+    try:
+        data = ENV_FILE.with_name(".env.session.dpapi").read_bytes()
+        if protect_session(data, decrypt=True) == cookie.encode():
+            return data
+    except OSError:
+        pass
+    return None
+
+
+def refresh_cache(previous: bytes, cookie: str) -> None:
+    cache = ENV_FILE.with_name(".env.session.dpapi")
+    tmp = None
+    try:
+        encrypted = protect_session(cookie.encode())
+        with tempfile.NamedTemporaryFile(dir=cache.parent, prefix=cache.name, delete=False) as output:
+            tmp = Path(output.name)
+            output.write(encrypted)
+        if cache.read_bytes() == previous:
+            tmp.replace(cache)
+            tmp = None
+    except OSError:
+        print("[Warning] Could not refresh the protected cookie. Using it for this run only.", file=sys.stderr)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def sanitize_name(name: str, fallback: str = "untitled") -> str:
@@ -761,15 +803,37 @@ def download_resource(
 
 def load_state(state_path: Path) -> dict[str, Any]:
     """Load previously downloaded resource records."""
-    if not state_path.exists():
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
-    state = json.loads(state_path.read_text(encoding="utf-8"))
     if not isinstance(state, dict):
         raise ValueError("Invalid sync state.")
     return state
 
 
-def save_state(state_path: Path, state: dict[str, Any]) -> None:
+def backup_history(path: Path) -> None:
+    """Preserve the original without parsing it before rebuilding history."""
+    if path.is_symlink() or not path.is_file():
+        raise OSError("Invalid state file")
+    backup = path.with_name(f"{path.name}.{secrets.token_hex(8)}.bak")
+    try:
+        os.link(path, backup)
+    except OSError:
+        # Some removable drives and synced folders do not support hard links.
+        with path.open("rb") as old:
+            out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".bak", delete=False)
+            backup = Path(out.name)
+            try:
+                with out:
+                    shutil.copyfileobj(old, out)
+            except BaseException:
+                backup.unlink(missing_ok=True)
+                raise
+    print(f"Previous history saved as {backup.name}")
+
+
+def save_state(state_path: Path, state: dict[str, Any], *, rebuilding: bool = False) -> None:
     """Atomically persist downloaded resource records cleanly in UTF-8 JSON."""
     state_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = None
@@ -779,6 +843,8 @@ def save_state(state_path: Path, state: dict[str, Any]) -> None:
         ) as tmp:
             tmp_path = Path(tmp.name)
             json.dump(state, tmp, ensure_ascii=False, indent=2)
+        if rebuilding and state_path.exists():
+            backup_history(state_path)
         tmp_path.replace(state_path)
     except BaseException:
         if tmp_path is not None:
@@ -841,14 +907,47 @@ def main() -> int:
     session = create_http_session(moodle_session)
     try:
         ensure_within_directory(download_root, state_path)
-        state = load_state(state_path)
-    except (OSError, ValueError):
-        print("[Error] Cannot read .downloaded.json. Check or back up the file before retrying.", file=sys.stderr)
+        if state_path.is_symlink() or (state_path.exists() and not state_path.is_file()):
+            raise ValueError("Invalid state path.")
+    except (OSError, ValueError, RuntimeError):
+        print("[Error] Unsafe history path. Check .downloaded.json.", file=sys.stderr)
         return 1
+
+    rebuilding = args.force
+    try:
+        state = {} if args.force else load_state(state_path)
+    except (OSError, ValueError, RecursionError):
+        print("[Warning] Cannot read history. Checking all resources.", file=sys.stderr)
+        state = {}
+        rebuilding = True
+
+    def persist() -> bool:
+        if args.dry_run or (rebuilding and not state):
+            return True
+        try:
+            save_state(state_path, state, rebuilding=rebuilding)
+            return True
+        except OSError:
+            print("[Error] History was not replaced. Check file permissions and disk space.", file=sys.stderr)
+            return False
 
     print("Verifying MOODLE_SESSION and fetching enrolled courses...")
     try:
-        sesskey, dashboard_html = fetch_sesskey_and_dashboard(session)
+        try:
+            sesskey, dashboard_html = fetch_sesskey_and_dashboard(session)
+        except SessionExpiredError:
+            previous = expired_cache(moodle_session)
+            if previous is None:
+                raise
+            print("The saved session was rejected. Paste a new cookie to continue.")
+            replacement = prompt_session()
+            if not replacement:
+                return 1
+            session.close()
+            session = create_http_session(replacement)
+            sesskey, dashboard_html = fetch_sesskey_and_dashboard(session)
+            if not args.dry_run:
+                refresh_cache(previous, replacement)
         courses = fetch_courses(session, sesskey, dashboard_html, classification)
     except SessionExpiredError as exc:
         print(f"[Auth Error] {exc}", file=sys.stderr)
@@ -874,8 +973,7 @@ def main() -> int:
             resources = collect_course_resources(session, course["url"])
         except SessionExpiredError as exc:
             print(f"\n[Aborted] {exc}", file=sys.stderr)
-            if not args.dry_run:
-                save_state(state_path, state)
+            persist()
             return 1
         except (requests.RequestException, ValueError) as exc:
             print(f"  [Skipped] Failed to load course page: {type(exc).__name__}")
@@ -906,8 +1004,7 @@ def main() -> int:
                 )
             except SessionExpiredError as exc:
                 print(f"\n[Aborted] {exc}", file=sys.stderr)
-                if not args.dry_run:
-                    save_state(state_path, state)
+                persist()
                 return 1
             except (requests.RequestException, ValueError, OSError) as exc:
                 print(f"  [Failed] Could not download resource: {type(exc).__name__}")
@@ -928,8 +1025,8 @@ def main() -> int:
                     "downloaded_at": datetime.now().isoformat(timespec="seconds"),
                 }
 
-    if not args.dry_run:
-        save_state(state_path, state)
+    if not persist():
+        return 1
 
     print(f"\nDone! Downloaded {new_count} new file(s), skipped {skip_count} already-synced file(s).")
     return 0

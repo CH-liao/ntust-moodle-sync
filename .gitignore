@@ -6,6 +6,7 @@
 # Local sync state & downloaded files
 downloaded.json
 .downloaded.json
+.downloaded.json.*.bak
 downloads/
 
 # Python cache & virtual environments

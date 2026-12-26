@@ -36,6 +36,10 @@ Double-click `run.bat` to initialize the environment and start syncing. Course f
 .\run.bat --force
 ```
 
+Normal sync skips previously downloaded resources, including records written by older versions. If the history is damaged, the tool checks all resources again. Use `--force` to start with an empty history and download every resource, including those previously recorded. A rebuild saves only successful downloads in the active history. If nothing downloads, the existing history stays in place.
+
+Before replacing an existing history during recovery or `--force`, the tool keeps the previous file as `.downloaded.json.<random>.bak` in the same folder. Keep these backups private. They can include older URLs and file names. If the backup cannot be made, downloaded files remain available and the old history is not overwritten. Dry runs do not create backups.
+
 ## Using on Another Computer
 
 ```powershell
@@ -50,7 +54,7 @@ Then double-click `run.bat` and paste your `MoodleSession` cookie when prompted.
 - New Windows environments use hash-checked dependencies with Python 3.11.5 or newer. To update an existing environment with a compatible interpreter, run `.\.venv\Scripts\python.exe -m pip install -r requirements.lock`. Older Python versions use the compatibility list and cannot install Soup Sieve 4 with its security fixes.
 
 - Treat `MoodleSession` like an active login credential—never share screenshots of it or hardcode it into source files.
-- When `MoodleSession` expires, log in to `moodle2.ntust.edu.tw` in your browser, press `F12` -> `Application` -> `Cookies`, copy the new `MoodleSession`, and rename `.env.session.dpapi` before running again. For legacy plaintext setups, clear only the old `MOODLE_SESSION` value in `.env` to switch to the hidden prompt.
+- When `MoodleSession` expires, log in to `moodle2.ntust.edu.tw` in your browser, press `F12` -> `Application` -> `Cookies`, copy the new `MoodleSession`, and paste it at the hidden prompt. If a saved Windows session is rejected at startup, the tool offers one retry. The existing cache is refreshed only after the new session passes the dashboard check. Press Enter to cancel. For legacy plaintext setups, clear only the old `MOODLE_SESSION` value in `.env` to switch to the hidden prompt.
 - New interactive cookies are protected by Windows DPAPI for the current user in `.env.session.dpapi`. If protection is unavailable, on other operating systems, or during a dry run, newly entered cookies stay in memory for that run only. Existing `.env` cookie values are still read and are not automatically rewritten. An explicit `MOODLE_SESSION` environment variable can also be used when the file has no real cookie.
 - Use `DOWNLOAD_DIR` to choose a private location if your Desktop is shared or synced. The local history includes course and file names. Existing URL keys remain readable. New entries store a fingerprint instead of the full URL.
 - Downloads and redirects are limited to HTTPS on `moodle2.ntust.edu.tw`. The default per-file limit is 512 MiB. Set `MAX_FILE_SIZE_MB` to a positive integer to adjust it.
